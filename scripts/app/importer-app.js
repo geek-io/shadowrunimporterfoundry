@@ -7,7 +7,7 @@ import { parseText } from '../parsers/text-parser.js';
 import { parseJSON, looksLikeJSON } from '../parsers/json-parser.js';
 import { ITEM_TYPES, ACTOR_TYPES } from '../parsers/types.js';
 import { FORMAT_GUIDE, guideTopicFor } from './format-guide.js';
-import { buildEntries, buildEntry, summarize, importEntries, listDestinations, listFolderPaths } from './creator.js';
+import { buildEntries, buildEntry, summarize, importEntries, listDestinations, listFolderPaths, NEW_COMPENDIUM } from './creator.js';
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 
@@ -69,6 +69,8 @@ export class SR5ImporterApp extends HandlebarsApplicationMixin(ApplicationV2) {
             options: {
                 actorDestination: 'world',
                 itemDestination: 'world',
+                actorPackName: '',
+                itemPackName: '',
                 actorFolder: saved.actorFolder ?? '',
                 itemFolder: saved.itemFolder ?? '',
                 duplicates: saved.duplicates ?? 'skip',
@@ -125,6 +127,8 @@ export class SR5ImporterApp extends HandlebarsApplicationMixin(ApplicationV2) {
             options: o,
             actorDestinations: listDestinations('Actor').map(d => ({ ...d, selected: d.value === o.actorDestination })),
             itemDestinations: listDestinations('Item').map(d => ({ ...d, selected: d.value === o.itemDestination })),
+            newActorPack: o.actorDestination === NEW_COMPENDIUM,
+            newItemPack: o.itemDestination === NEW_COMPENDIUM,
             actorFolders: listFolderPaths('Actor', o.actorDestination),
             itemFolders: listFolderPaths('Item', o.itemDestination),
             duplicateOptions: ['skip', 'replace', 'copy'].map(v => ({ value: v, label: t(`Duplicates.${v}`), selected: o.duplicates === v })),
@@ -207,7 +211,15 @@ export class SR5ImporterApp extends HandlebarsApplicationMixin(ApplicationV2) {
             const key = ev.target.dataset.option;
             const value = ev.target.type === 'checkbox' ? ev.target.checked : ev.target.value;
             this.importState.options[key] = value;
-            if (key === 'actorDestination' || key === 'itemDestination') this.render();
+            if (key === 'actorDestination' || key === 'itemDestination') {
+                // A new compendium: suggest a name from the first file ("Dirty Laundry Actors").
+                const nameKey = key === 'actorDestination' ? 'actorPackName' : 'itemPackName';
+                if (value === NEW_COMPENDIUM && !this.importState.options[nameKey]) {
+                    const file = this.importState.files[0]?.name?.replace(/\.[a-z0-9]+$/i, '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
+                    this.importState.options[nameKey] = `${file ? file.slice(0, 60) : 'SR5 Import'} ${key === 'actorDestination' ? 'Actors' : 'Items'}`;
+                }
+                this.render();
+            }
         }));
     }
 
@@ -378,7 +390,7 @@ export class SR5ImporterApp extends HandlebarsApplicationMixin(ApplicationV2) {
         s.progress = { done: 0, total: s.entries.filter(e => e.include && !e.error).length, name: '' };
         this.render();
         try {
-            const summary = await importEntries(s.entries, {
+            const runOptions = {
                 ...s.options,
                 onProgress: p => {
                     s.progress = p;
@@ -387,7 +399,16 @@ export class SR5ImporterApp extends HandlebarsApplicationMixin(ApplicationV2) {
                     const lbl = this.element?.querySelector('.sr5i-import-progress .label');
                     if (lbl) lbl.textContent = p.name ? t('Import.Working', { name: p.name, done: p.done + 1, total: p.total }) : '';
                 },
-            });
+            };
+            let summary;
+            try {
+                summary = await importEntries(s.entries, runOptions);
+            } finally {
+                // A compendium created for this import is now the selected destination.
+                for (const key of ['actorDestination', 'itemDestination']) {
+                    if (s.options[key] === NEW_COMPENDIUM && runOptions[key] !== NEW_COMPENDIUM) s.options[key] = runOptions[key];
+                }
+            }
             s.summary = summary;
             const created = summary.created.length + summary.replaced.length;
             if (created) ui.notifications.info(t('Import.Done', { count: created }));

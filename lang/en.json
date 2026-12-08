@@ -9,6 +9,7 @@
         },
         "Labels": {
             "Actor": "Actor",
+            "Item": "Item",
             "PastedText": "Pasted text"
         },
         "Source": {
@@ -60,6 +61,9 @@
             "ItemsTo": "Items into",
             "ActorFolder": "Actor folder",
             "ItemFolder": "Item folder",
+            "PackName": "Name of the new compendium",
+            "PackNamePlaceholder": "Name of the new compendium",
+            "PackNameHint": "Created in this world when you import. If a compendium with this name already exists, it is used.",
             "FolderPlaceholder": "Optional, e.g. NPCs/Gangers (created if missing)",
             "Duplicates": "If a document with the same name and type exists",
             "MatchItems": "Copy owned items from world Items and compendiums when the names match",
@@ -77,7 +81,8 @@
             "SkippedExisting": "already exists"
         },
         "Destination": {
-            "World": "World"
+            "World": "World",
+            "New": "Create a new compendium…"
         },
         "Duplicates": {
             "skip": "Skip it",
@@ -113,6 +118,9 @@
             "NameOnly": "No match in your Items or compendiums, created with the name only: {names}. Fill them in on the sheet, or import a compendium of them first and re-import."
         },
         "Errors": {
+            "PackNameMissing": "Give the new {document} compendium a name.",
+            "PackLocked": "The compendium \"{name}\" is locked. Unlock it or choose another name.",
+            "PackNeedsGM": "Only a Gamemaster can create a compendium.",
             "WrongSystem": "SR5 Importer needs the Shadowrun 5th Edition system.",
             "NothingFound": "Nothing to import was found. Open the Formatting guide under Parsing to see the layout each kind of entry needs, or choose a type under Parsing.",
             "UnknownType": "\"{type}\" is not a {document} type in this system version.",

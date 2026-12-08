@@ -162,6 +162,8 @@
         <div class="sr5i-grid">
             <label>{{localize "SR5IMPORTER.Import.ActorsTo"}}
                 <select data-option="actorDestination">{{#each actorDestinations}}<option value="{{value}}" {{#if selected}}selected{{/if}}>{{label}}</option>{{/each}}</select>
+                {{#if newActorPack}}<input type="text" data-option="actorPackName" value="{{options.actorPackName}}" placeholder="{{localize "SR5IMPORTER.Import.PackNamePlaceholder"}}" aria-label="{{localize "SR5IMPORTER.Import.PackName"}}">
+                <small>{{localize "SR5IMPORTER.Import.PackNameHint"}}</small>{{/if}}
             </label>
             <label>{{localize "SR5IMPORTER.Import.ActorFolder"}}
                 <input type="text" data-option="actorFolder" value="{{options.actorFolder}}" list="sr5i-actor-folders" placeholder="{{localize "SR5IMPORTER.Import.FolderPlaceholder"}}">
@@ -169,6 +171,8 @@
             </label>
             <label>{{localize "SR5IMPORTER.Import.ItemsTo"}}
                 <select data-option="itemDestination">{{#each itemDestinations}}<option value="{{value}}" {{#if selected}}selected{{/if}}>{{label}}</option>{{/each}}</select>
+                {{#if newItemPack}}<input type="text" data-option="itemPackName" value="{{options.itemPackName}}" placeholder="{{localize "SR5IMPORTER.Import.PackNamePlaceholder"}}" aria-label="{{localize "SR5IMPORTER.Import.PackName"}}">
+                <small>{{localize "SR5IMPORTER.Import.PackNameHint"}}</small>{{/if}}
             </label>
             <label>{{localize "SR5IMPORTER.Import.ItemFolder"}}
                 <input type="text" data-option="itemFolder" value="{{options.itemFolder}}" list="sr5i-item-folders" placeholder="{{localize "SR5IMPORTER.Import.FolderPlaceholder"}}">

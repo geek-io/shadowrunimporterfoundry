@@ -3,7 +3,7 @@
  * from plain text into a normalized actor record.
  */
 import {
-    ATTRIBUTE_ALIASES, SKILL_GROUPS, skillKey, splitList, parseAugmented, toNumber, tidyName,
+    ATTRIBUTE_ALIASES, SKILL_GROUPS, skillKey, splitList, parseAugmented, toNumber, tidyName, properName,
 } from './common.js';
 import { parseStatTokens } from './fields.js';
 import { parseLooseRow } from './tables.js';
@@ -36,7 +36,7 @@ export function isAttributeHeader(line) {
 /** Is this line a vehicle stat header ("Handl Speed Accel Bod Armor Pilot Sensor Seats")? */
 export function isVehicleHeader(line) {
     const s = String(line ?? '').toLowerCase();
-    return /\bhand(l|ling)?\b/.test(s) && /\bspeed\b/.test(s) && /\b(bod|body)\b/.test(s) && /\bpilot\b/.test(s);
+    return /\bhand(l|ling)?\b/.test(s) && /\bspeed\b/.test(s) && /\b(bod|body)\b/.test(s) && /\bpil(ot)?\b/.test(s);
 }
 
 function parseAttributeValue(token) {
@@ -148,8 +148,14 @@ function isRoleLine(t) {
 function setRole(f, t) {
     const m = /(human|elf|elven|dwarf|dwarven|ork|orc|troll)/i.exec(t);
     if (m) f.metatype = METATYPES[m[1].toLowerCase().replace(/^elven$/, 'elf').replace(/^dwarven$/, 'dwarf')];
-    f.role = t.replace(/\s+/g, ' ').trim();
+    if (!METATYPE_TAG.test(t.trim())) f.role = t.replace(/\s+/g, ' ').trim();
 }
+/** "(4, Human, Professional Rating 5)" or "(Male Troll, Shamanic Mystic Adept)" under a name. */
+export function isTagLine(t) {
+    if (!/^\(.+\)$/.test(t) || t.length > 90) return false;
+    return !!parseGroupLine(t) || /\b(?:human|elf|elven|dwarf|dwarven|ork|orkish|orc|troll|oni|koborokuru)\b/i.test(t);
+}
+const sameName = (a, b) => String(a).toLowerCase().replace(/[^a-z0-9]+/g, '') === String(b).toLowerCase().replace(/[^a-z0-9]+/g, '');
 /** "Chris Jenkins", "“Stereotype” Abellard": a short line with every word capitalised. */
 function isTitleCaseLine(t) {
     const words = t.split(/\s+/);
@@ -178,6 +184,7 @@ const SECTIONS = [
     ['powers', /^(?:critter\s+|spirit\s+|sprite\s+)?powers?\b/i],
     ['complex_forms', /^complex\s+forms?\b/i],
     ['programs', /^(?:programs?|autosofts?)\b/i],
+    ['sensors', /^sensors?\b(?=\s*:)/i],
     ['contacts', /^contacts?\b/i],
     ['metamagics', /^metamagics?\b/i],
     ['echoes', /^echoes\b/i],
@@ -231,7 +238,9 @@ function joinListLines(lines) {
                 // Word broken across lines: "frighten-" + "ing" → "frightening", "Semi-" + "Automatics" → "Semi-Automatics".
                 out = /^[a-z]/.test(t) ? prev.slice(0, -1) : prev;
             } else {
-                const endsItem = depth === 0 && (/[\])]$/.test(prev) || (/[A-Za-z0-9]$/.test(prev) && /^[A-Z]/.test(t) && /\d$|\]$|\)$/.test(prev)));
+                // (A bare rating on the next line, "Unarmed Combat (Aikido)" / "6(9) (+2)", belongs to the item.)
+                const endsItem = depth === 0 && !/^\d+(?:\s*\(\+?\d+\))*\s*(?:,|$)/.test(t)
+                    && (/[\])]$/.test(prev) || (/[A-Za-z0-9]$/.test(prev) && /^[A-Z]/.test(t) && /\d$|\]$|\)$/.test(prev)));
                 out += (depth === 0 && (prev.endsWith(',') || prev.endsWith(';'))) ? ' ' : endsItem ? ', ' : ' ';
             }
         }
@@ -285,7 +294,7 @@ export function parseSkillEntry(entry, { defaultRating } = {}) {
         else flat.split(/[,/]| or /).map(x => x.replace(/\+\d+/, '').trim()).filter(Boolean).forEach(x => out.specs.push(x));
         return true;
     });
-    const rating = /(?:^|\s)(\d+)(?:\s*\(\s*\+?\d+\s*\))?\s*$/.exec(s) ?? /(?:^|\s)(\d+)\b/.exec(s);
+    const rating = /(?:^|\s)(\d+)(?:\s*\(\s*\+?\d+\s*\))*\s*$/.exec(s) ?? /(?:^|\s)(\d+)\b/.exec(s);
     if (rating) {
         out.rating = Number(rating[1]);
         s = (s.slice(0, rating.index) + ' ' + s.slice(rating.index + rating[0].length)).trim();
@@ -375,8 +384,18 @@ function parseNamedEntry(entry) {
     // "…, Sapience, and Venom": the last item of a list keeps its "and".
     let s = entry.trim().replace(/\.$/, '').replace(/^(?:and|&)\s+/i, '');
     const out = { name: s, rating: undefined, bracket: '', paren: '' };
-    const bracket = /\[([^\]]*)\]/.exec(s);
-    if (bracket) { out.bracket = bracket[1].trim(); s = (s.slice(0, bracket.index) + s.slice(bracket.index + bracket[0].length)).trim(); }
+    // The first [...] group, with any brackets inside it ("helmet [w/ commlink [Device Rating 7], trodes]");
+    // one the book never closed runs to the end.
+    const open = s.indexOf('[');
+    if (open >= 0) {
+        let depth = 0, close = s.length;
+        for (let k = open; k < s.length; k++) {
+            if (s[k] === '[') depth++;
+            else if (s[k] === ']' && --depth === 0) { close = k; break; }
+        }
+        out.bracket = s.slice(open + 1, close).trim();
+        s = `${s.slice(0, open)} ${s.slice(close + 1)}`.replace(/\s+/g, ' ').trim();
+    }
     const paren = firstParenGroup(s);
     if (paren) {
         const inner = paren[1].trim();
@@ -431,7 +450,8 @@ function item(type, name, fields = {}, hint = {}) {
  * @returns {object} actor record
  */
 export function parseStatBlock(text, opts = {}) {
-    const lines = String(text ?? '').split('\n').map(l => l.replace(/\s+$/, ''));
+    // "(w( image link, smartlink)": a misprint for "(w/ ...".
+    const lines = String(text ?? '').split('\n').map(l => l.replace(/\s+$/, '').replace(/\(w\(\s*/g, '(w/ '));
     // Label tables wrap a long label: "Condition   15 / 12" with "Monitor" on the next line.
     const WRAPPED = [[/^condition\b(?!\s+monitor)/i, /^monitors?$/i, 'Condition Monitor'],
         [/^(physical|astral|matrix)\b(?!\s+initiative)(?=\s+\d)/i, /^initiative$/i, '$1 Initiative'],
@@ -529,6 +549,11 @@ export function parseStatBlock(text, opts = {}) {
                 for (let k = i0; k <= j; k++) consumed.add(k);
                 setRole(f, lines[j].trim());
                 i0 = j + 1;
+            } else if (j > i0 && j < stop && isTitleCaseLine(title.replace(/,/g, '')) && isTagLine(lines[j].trim())) {
+                // "NeoNET Trans-Asia" / "Security Trooper" / "(4, Human, Professional Rating 5)".
+                title = [title, ...lines.slice(i0, j).map(l => l.trim())].join(' ');
+                for (let k = i0; k < j; k++) consumed.add(k);
+                i0 = j;
             } else if (isRoleLine(lines[i0]?.trim() ?? '')) {
                 setRole(f, lines[i0].trim());
                 consumed.add(i0);
@@ -545,6 +570,17 @@ export function parseStatBlock(text, opts = {}) {
                 consumed.add(i);
                 continue;
             }
+            // "(Male Troll, Shamanic Mystic Adept)": metatype and role in parentheses.
+            if (isTagLine(t)) {
+                setRole(f, t.slice(1, -1));
+                consumed.add(i);
+                continue;
+            }
+            // The name printed again as the title of the stat box. Small capitals come out of a PDF in
+            // lower case ("yakuza kobun"); such a line right above the table is a box title too.
+            if (t && sameName(t, title)) { consumed.add(i); continue; }
+            if (/^[a-z0-9][a-z0-9 '’\-]{1,38}$/.test(t) && t.split(/\s+/).length <= 5 && !lines.slice(i + 1, stop).some(l => l.trim())
+                && (!lines[i - 1]?.trim() || consumed.has(i - 1))) { consumed.add(i); continue; }
             // "FEMALE HUMAN" / "HUMAN, PROFESSIONAL RATING 2" under the name.
             const tag = /^((?:(?:male|female|androgynous)\s+)?(?:human|elf|dwarf|ork|orc|troll)s?(?:\s+(?:male|female))?)(?:\s*[,;]\s*professional\s+rating\s*(\d+))?$/i.exec(t);
             if (tag) {
@@ -578,7 +614,7 @@ export function parseStatBlock(text, opts = {}) {
     const meta = /\b(human|elf|ork|orc|dwarf|troll)\b/i.exec(`${title} ${titleExtra}`);
     if (meta) f.metatype = METATYPES[meta[1].toLowerCase()];
     title = title.replace(/\(\s*(professional\s+rating|pr|force|level|rating)\s*:?\s*\d+\s*\)/ig, '').replace(/\s*[-:–]\s*$/, '').trim();
-    record.name = tidyName(title);
+    record.name = properName(tidyName(title));
     // "HYBRID FORM" with "(FORCE 5 SOLDIER ANT SPIRITS, 3)": "Soldier Ant Spirit (Hybrid Form)".
     if (f.spiritKind) {
         const kind = tidyName(f.spiritKind).replace(/\bspirits\b/i, 'Spirit');
@@ -624,6 +660,8 @@ export function parseStatBlock(text, opts = {}) {
         // Inside an open bracket ("jammer (area," / "Rating 4)") the line carries on the item above.
         // (Only the last two lines count, so a bracket the book never closed earlier doesn't swallow the block.)
         if (sec && current && bracketDepth(current.lines.slice(-2).join(' ')) > 0) sec = null;
+        // "... Exotic Ranged" / "Weapon: Flamethrower 1, Firearms skill group 3, ...": a wrapped skill name.
+        if (sec?.key === 'weapons' && current && /\bexotic\s+(?:ranged|melee)$/i.test(current.lines[current.lines.length - 1] ?? '')) sec = null;
         // "Orthoskin" / "Rating 4, Pain Editor, ...": a wrapped list item, not a Rating line.
         if (sec?.key === 'rating' && current && LIST_SECTIONS.has(current.key) && /^rating\s*:?\s*\d+\s*,/i.test(t)
             && !/,$/.test(current.lines[current.lines.length - 1] ?? '')) sec = null;
@@ -636,6 +674,13 @@ export function parseStatBlock(text, opts = {}) {
                 sections.push(current);
                 return;
             }
+        }
+        // "Drunken Boxing Maneuvers: Called Shot, ...": a label this importer has no field for, after a
+        // list that has ended, is kept as a note rather than run onto the list.
+        if (!sec && colonStyle && current && LIST_SECTIONS.has(current.key) && bracketDepth(current.lines.slice(-2).join(' ')) === 0
+            && !/[,\-–]$/.test(current.lines[current.lines.length - 1] ?? '')) {
+            const u = /^([A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+){1,3}):\s+(\S.*)$/.exec(t);
+            if (u) { current = { key: 'other_label', lines: [t] }; sections.push(current); return; }
         }
         // A footnote ("* A Thunderbird magician must ...") goes to the notes, not onto the list above.
         if (!sec && /^\*\s*[A-Z]/.test(t) && t.split(/\s+/).length >= 5) {
@@ -733,8 +778,10 @@ function finalizeByType(record) {
         f.icType = icTypeFromName(record.name);
     } else if (record.type === 'vehicle') {
         f.vehicle ??= {};
-        f.vehicle.vehicleType ??= vehicleTypeFromText(record.name);
-        f.vehicle.isDrone ??= /drone|\bmct\b|\bgm-nissan doberman|roto-?drone|fly-?spy|dragonfly/i.test(record.name);
+        // The kind of vehicle may be on the line under the name ("Medium Roto-Drone", "(Police Car)").
+        const kindText = `${record.name} ${(f.description ?? '').split('\n')[0].slice(0, 60)}`;
+        f.vehicle.vehicleType ??= vehicleTypeFromText(kindText);
+        f.vehicle.isDrone ??= /drone|\bmct\b|\bgm-nissan doberman|roto-?drone|fly-?spy|dragonfly/i.test(kindText);
     } else {
         if (f.critter) for (const c of record.children) if (c.type === 'adept_power') c.type = 'critter_power';
         const mag = f.attributes.magic?.base ?? 0;
@@ -760,7 +807,8 @@ export function parseInitiative(text) {
 function parseVehicleRow(header, row) {
     // Header: Handl Speed Accel Bod Armor Pilot Sensor Seats [Avail] [Cost]
     const heads = header.trim().split(/\s+/).map(h => h.toLowerCase().replace(/[^a-z]/g, ''));
-    const tokens = String(row ?? '').trim().match(/\d+\s*\/\s*\d+|\d+(?:,\d{3})*(?:\.\d+)?\s*¥?|[-–—]|\d+[RF]/gi) ?? [];
+    // "3 (4)", "1 (3)": the value with an upgrade in brackets; the base value is read.
+    const tokens = String(row ?? '').trim().replace(/\s*\(\s*\d+\s*\)/g, '').match(/\d+\s*\/\s*\d+|\d+(?:,\d{3})*(?:\.\d+)?\s*¥?|[-–—]|\d+[RF]/gi) ?? [];
     return vehicleFromColumns(heads, tokens);
 }
 
@@ -781,7 +829,7 @@ export function vehicleFromColumns(heads, tokens) {
                 v.acceleration = pair ? Number(pair[1]) : n; if (pair) v.off_road_acceleration = Number(pair[2]); break;
             case 'bod': case 'body': v.body = n; break;
             case 'armor': case 'armour': case 'arm': v.armor = n; break;
-            case 'pilot': v.pilot = n; break;
+            case 'pilot': case 'pil': v.pilot = n; break;
             case 'sensor': case 'sens': v.sensor = n; break;
             case 'seats': case 'seat': v.seats = n; break;
             case 'avail': case 'availability': v.avail = /^[-–—]$/.test(t) ? '' : t.trim(); break;
@@ -797,7 +845,11 @@ function handleSection(record, key, lines, warnings) {
     const text = joinListLines(lines);
     // Entries without a word ("(+2)" left over when a line is missing from the PDF) are skipped.
     // "...with helmet [w/ chemseal] Hermes Ikon commlink [...]": a comma missing between two items.
-    const list = () => splitList(fixBrackets(text).replace(/(\w[^,[\]]*\[[^\]]*\])\s+(?=[A-Z][a-z]+ [A-Z])/g, '$1, ')).map(x => x.trim()).filter(x => x && !/^(none|-|—)$/i.test(x) && /[A-Za-z]{2}/.test(x));
+    const list = () => splitList(fixBrackets(text.replace(/\b(acc(?:uracy)?\s*\d+)\s*\[(\d+)\]/gi, '$1($2)').replace(/\(w\(\s*/g, '(w/ ')
+        .replace(/([A-Za-z])\s*,\s*(\d+)\s*(?=,|$)/g, (m, a, n) => (key === 'skills' || key === 'knowledge' ? `${a} ${n}` : m))).replace(/(\w[^,[\]]*\[[^\]]*\])\s+(?=[A-Z][a-z]+ [A-Z])/g, '$1, ')).map(x => x.trim()).filter(x => x && !/^(none|-|—)$/i.test(x) && /[A-Za-z]{2}/.test(x));
+    // "Guts, Toughness / SINner (Japan)", "wired reflexes 1 / cerebral booster 2": a slash between the
+    // positive and negative qualities, or the cyberware and the bioware, separates two items.
+    const slashList = () => list().flatMap(e => (bracketDepth(e.split(' / ')[0]) === 0 ? e.split(/\s+\/\s+/) : [e])).map(x => x.trim()).filter(Boolean);
     switch (key) {
         case 'initiative': {
             const init = parseInitiative(text);
@@ -834,7 +886,8 @@ function handleSection(record, key, lines, warnings) {
         }
         case 'skills': {
             const defaultRating = record.type === 'spirit' || f.force !== undefined ? f.force : undefined;
-            for (const entry of list()) {
+            // "Negotiation 5 (Haggling +2) Throwing 1": a comma missing between two skills.
+            for (const entry of list().flatMap(e => e.split(/(?<=\d\s*\))\s+(?=[A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+)*\s+\d+\b)/))) {
                 // Inline knowledge / language markers inside the skills line.
                 const s = parseSkillEntry(entry, { defaultRating });
                 if (!s) continue;
@@ -857,6 +910,10 @@ function handleSection(record, key, lines, warnings) {
                     record.skills.push({ name: s.name, rating: s.rating ?? 0, specs: s.specs.filter(x => x !== kn), category: 'knowledge', knowledgeType: kind });
                     continue;
                 }
+                // "Pilot 2 (Aircraft)", "Pilot: Ground 5": the craft is part of the skill's name.
+                const craft = /^pilot\s*:\s*(.+)$/i.exec(s.name)?.[1] ?? (/^pilot$/i.test(s.name) && s.specs.length === 1 ? s.specs[0] : null);
+                const pilot = craft && { aircraft: 'Pilot Aircraft', aerospace: 'Pilot Aerospace', ground: 'Pilot Ground Craft', 'ground craft': 'Pilot Ground Craft', walker: 'Pilot Walker', watercraft: 'Pilot Watercraft', water: 'Pilot Watercraft' }[craft.trim().toLowerCase()];
+                if (pilot) { s.name = pilot; s.specs = []; }
                 const key = skillKey(s.name);
                 if (!key) warnings.push(`Skill "${s.name}" is not a standard active skill; imported as a custom skill.`);
                 record.skills.push({ name: s.name, key, rating: s.rating, specs: s.specs, category: 'active', ratingFromForce: s.rating === defaultRating && defaultRating !== undefined && !/\d/.test(entry) });
@@ -885,7 +942,7 @@ function handleSection(record, key, lines, warnings) {
             break;
         }
         case 'qualities': {
-            for (const entry of list()) {
+            for (const entry of slashList()) {
                 const e = parseNamedEntry(entry);
                 record.children.push(item('quality', e.name, { rating: e.rating, notes: e.paren && e.rating === undefined ? e.paren : undefined }));
             }
@@ -894,7 +951,7 @@ function handleSection(record, key, lines, warnings) {
         case 'augmentations': {
             // "[all betaware]  Bone Density 4, Orthoskin Rating 4": a grade for the whole list.
             let all = '';
-            for (let entry of list()) {
+            for (let entry of slashList()) {
                 const lead = /^\[([^\]]*)\]\s*(.*)$/.exec(entry);
                 if (lead) { all = lead[1].replace(/^all\s+/i, '').trim(); entry = lead[2]; }
                 if (!entry) continue;
@@ -1036,6 +1093,9 @@ function handleSection(record, key, lines, warnings) {
             break;
         }
         case 'notes': f.notes = [f.notes, text].filter(Boolean).join('\n\n'); break;
+        case 'sensors':
+            f.notes = [f.notes, `Sensors: ${text}`].filter(Boolean).join('\n\n');
+            break;
         case 'registered_sprites':
             f.notes = [f.notes, `Registered sprites: ${text}`].filter(Boolean).join('\n\n');
             break;

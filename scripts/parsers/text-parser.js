@@ -2,13 +2,15 @@
  * Turn arbitrary pasted / extracted text into import records.
  * Handles many entries at once: stat blocks, labeled item entries, and gear tables.
  */
-import { normalizeText, tidyName, toNumber } from './common.js';
+import { normalizeText, tidyName, properName, toNumber } from './common.js';
 import { parseLabeledLine } from './fields.js';
 import { resolveType, sectionHeading, isBioware } from './types.js';
-import { parseStatBlock, isAttributeHeader, isVehicleHeader, sectionOf } from './statblock.js';
+import { parseStatBlock, isAttributeHeader, isVehicleHeader, sectionOf, isTagLine } from './statblock.js';
 import { parseTable, parseTableHeader, parseLooseRow } from './tables.js';
 import { findHostBlocks, parseHostBlock } from './host.js';
 import { findContactCards } from './contact-card.js';
+import { findChummerSheets, parseChummerSheet } from './chummer-sheet.js';
+import { findHeroLabSheets, parseHeroLabSheet } from './herolab-sheet.js';
 
 const SEPARATOR = /^\s*(?:-{3,}|={3,}|\*{3,}|_{3,}|#{3,}|—{2,})\s*$/;
 const DESCRIPTOR_WORDS = /^(direct|indirect|elemental|active|passive|directional|area|psychic|realistic|obvious|single[- ]sense|multi[- ]sense|mental|physical|environmental|damaging|essence|extended|sense|anchored|material link|minion|spell|spotter|mana|blood|contractual)$/i;
@@ -23,11 +25,13 @@ const ACTOR_HINT_LINE = /^(initiative|init|condition monitor|limits|skills|armor
  * @returns {{records: object[], skipped: string[]}}
  */
 export function parseText(text, opts = {}) {
-    const clean = joinSplitParens(normalizeText(text));
-    const chunks = splitChunks(clean);
+    const editions = stripSixthWorld(joinSplitParens(normalizeText(text)));
+    const chunks = splitChunks(editions.text);
     const records = [];
     const skipped = [];
-    const context = { section: null };
+    if (editions.dropped) skipped.push(`Shadowrun, Sixth World stats were left out (${editions.dropped} section${editions.dropped === 1 ? '' : 's'}); the Fifth Edition stats were imported.`);
+    const sixthOnly = [];
+    const context = { section: null, sixthOnly };
 
     for (const chunk of chunks) {
         const lines = chunk.split('\n');
@@ -37,7 +41,15 @@ export function parseText(text, opts = {}) {
         if (opts.forceType) applyForcedType(r, opts.forceType);
         r.source = opts.sourceLabel ?? 'text';
     }
-    return { records: mergeReprints(dedupe(records)), skipped };
+    const result = mergeReprints(dedupe(editions.found ? firstHosts(records) : records));
+    // NPCs the book only gives Sixth World stats for.
+    // "Keizo Shiroyama" and "Shiroyama Keizo", "Spirits of Air" and "Spirit of Air" are the same.
+    const key = n => String(n).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').map(w => w.replace(/s$/, '')).sort().join('');
+    const have = new Set(result.filter(r => r.documentName === 'Actor').map(r => key(r.name)));
+    const only = [...new Map((editions.names ?? []).concat(sixthOnly).map(n => [key(n), properName(tidyName(n))])).entries()]
+        .filter(([k, n]) => k && !/[.!?]$/.test(n) && !have.has(k)).map(([, n]) => n);
+    if (only.length) skipped.push(`Only Sixth World stats are printed for: ${only.join(', ')}. They were not imported.`);
+    return { records: result, skipped };
 }
 
 /** Identical entries printed more than once (handout cards, a vehicle repeated in two scenes) import once. */
@@ -119,6 +131,72 @@ function joinSplitParens(text) {
     return lines.join('\n');
 }
 
+/**
+ * Books written for two editions print every NPC and host twice, under "Shadowrun, Fifth Edition"
+ * and "Shadowrun, Sixth World" headings (also "Fifth Edition stats", "5E and 6W stats"). This is a
+ * Fifth Edition importer: what stands under a Sixth World heading is left out, up to the next edition
+ * heading or adventure heading. The headings themselves become separators, never names.
+ */
+const EDITION = /^(?:shadowrun\s*,?\s*)?(?:(fifth edition|5e|sr5)|(sixth world|6e|6w|sr6))(?:\s+stats)?$/i;
+const BOTH_EDITIONS = /^(?:shadowrun\s*,?\s*)?(?:5e|sr5|fifth edition)\s*(?:and|&|\/)\s*(?:6w|6e|sr6|sixth world)(?:\s+stats)?$/i;
+
+function stripSixthWorld(text) {
+    const lines = text.split('\n');
+    const out = [];
+    let sixth = false, found = false, dropped = 0;
+    const names = [];           // NPCs with a stat table in the Sixth World sections
+    for (let i = 0; i < lines.length; i++) {
+        let t = lines[i].trim();
+        // "Shadowrun," over "Sixth World stats".
+        if (/^shadowrun\s*,$/i.test(t) && (EDITION.test(`${t} ${lines[i + 1]?.trim() ?? ''}`) || BOTH_EDITIONS.test(`${t} ${lines[i + 1]?.trim() ?? ''}`))) {
+            t = `${t} ${lines[i + 1].trim()}`;
+            i++;
+        }
+        const both = BOTH_EDITIONS.test(t);
+        const m = both ? null : EDITION.exec(t);
+        if (both || m) {
+            found = true;
+            sixth = !both && !!m[2];
+            if (sixth) dropped++;
+            out.push('', '---', '');
+            continue;
+        }
+        if (sixth && (ADVENTURE_HEADING.test(t) || /^scene\s+\d+\b/i.test(t))) sixth = false;
+        if (!sixth) out.push(lines[i]);
+        else if (isAttributeHeader(t)) {
+            // Its name: the line above "(1, Human, Professional Rating 4)", or the box title above the table.
+            for (let k = i - 1, seen = 0; k >= 0 && seen < 4; k--) {
+                const u = lines[k].trim();
+                if (!u) continue;
+                seen++;
+                if (isTagLine(u) && lines[k - 1]?.trim()) {
+                    const up = lines[k - 2]?.trim() ?? '';
+                    const two = up && up.split(/\s+/).length <= 4 && /^[A-Z0-9]/.test(up) && !/[.:;!?)]$/.test(up) && !EDITION.test(up) && !/^shadowrun/i.test(up);
+                    names.push(`${two ? `${up} ` : ''}${lines[k - 1].trim()}`);
+                    break;
+                }
+                if (seen === 1 && /^[A-Za-z][A-Za-z0-9 '’".“”\-]{1,40}$/.test(u) && !isTagLine(u)) { names.push(u); if (!lines.slice(Math.max(0, k - 3), k).some(l => isTagLine(l.trim()))) break; names.pop(); }
+            }
+        }
+    }
+    return { text: found ? out.join('\n') : text, found, dropped, names };
+}
+
+/** In a two-edition book a host printed again later is the other edition's copy: the first is kept. */
+function firstHosts(records) {
+    const seen = new Set();
+    return records.filter(r => {
+        if (r.type !== 'host') return true;
+        const k = String(r.name).toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\bhost\b/g, '').trim();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+    });
+}
+
+/** A Sixth World stat block: its second table is "DR  I/ID  AC  CM  MOVE". */
+const SIXTH_WORLD_ROW = /^\s*DR\s+I\/ID\s+AC\s+CM\b/im;
+
 function splitChunks(text) {
     const out = [];
     let cur = [];
@@ -146,7 +224,11 @@ function parseChunk(lines, context, opts, records, skipped) {
     // 0. Matrix hosts ("HOST: NAME" and its Rating/Attack/Sleaze/Data Proc./Firewall table) and contact
     //    cards ("NAME" / role / "Connection Rating: 2") are items printed among an adventure's NPCs;
     //    cut them out first, then read what is around them.
-    const special = [
+    // Character sheets (Chummer, Hero Lab) fill the whole text: nothing else is looked for beside them.
+    const heroLab = findHeroLabSheets(lines);
+    const sheets = heroLab.length ? heroLab : findChummerSheets(lines);
+    const readSheet = heroLab.length ? parseHeroLabSheet : parseChummerSheet;
+    const special = sheets.length ? sheets.map(b => ({ ...b, make: () => readSheet(lines.slice(b.start, b.end)) })) : [
         ...findHostBlocks(lines, { isStart: l => isAttributeHeader(l) || isVehicleHeader(l) || !!parseTableHeader(l) })
             .map(b => ({ ...b, make: () => parseHostBlock(lines.slice(b.start, b.end)) })),
         ...findContactCards(lines).map(c => ({ ...c, make: () => c.record })),
@@ -155,7 +237,7 @@ function parseChunk(lines, context, opts, records, skipped) {
         let pos = 0;
         for (const b of special) {
             if (b.start > pos) parseChunk(lines.slice(pos, b.start), context, opts, records, skipped);
-            records.push(b.make());
+            records.push(...[].concat(b.make()));
             pos = b.end;
         }
         if (pos < lines.length && lines.slice(pos).some(l => l.trim())) parseChunk(lines.slice(pos), context, opts, records, skipped);
@@ -169,6 +251,10 @@ function parseChunk(lines, context, opts, records, skipped) {
             const regionEnd = n + 1 < actorStarts.length ? actorStarts[n + 1] : lines.length;
             const end = actorBlockEnd(lines, start, regionEnd);
             const block = lines.slice(start, end).join('\n');
+            if (SIXTH_WORLD_ROW.test(lines.slice(start, regionEnd).join('\n'))) {
+                context.sixthOnly?.push(lines[start].trim());
+                return;
+            }
             const forced = context.section?.documentName === 'Actor' ? context.section.type : undefined;
             const rec = parseStatBlock(block, { forceType: opts.forceType && resolveType(opts.forceType)?.documentName === 'Actor' ? resolveType(opts.forceType).type : forced });
             if (context.section?.hint?.critter) rec.fields.critter = true;
@@ -253,7 +339,24 @@ function findActorStarts(lines) {
             floor = prevEnd < h ? prevEnd : headers[n - 1] + 2;
         }
         let title = -1;
-        for (let j = h - 1; j >= floor; j--) {
+        // "(1, Human, Professional Rating 4)" or "(Male Troll, Physical Adept)" marks the name line
+        // above it, however long the description between it and the table is.
+        for (let j = h - 1, seen = 0; j > floor && seen < 40; j--) {
+            const t = lines[j].trim();
+            if (!t) continue;
+            seen++;
+            if (isTagLine(t)) {
+                let k = j - 1;
+                if (!lines[k].trim() || !isActorTitle(lines[k])) break;
+                const caps = isCaps(lines[k].trim());
+                while (k - 1 >= floor && lines[k - 1].trim() && isActorTitle(lines[k - 1]) && (!caps || isCaps(lines[k - 1].trim()))
+                    && !sectionOf(lines[k - 1].trim()) && lines[k - 1].trim().split(/\s+/).length <= 4) k--;
+                title = k;
+                break;
+            }
+            if (isAttributeHeader(t) || belongsToBlock(t)) break;
+        }
+        for (let j = h - 1; title < 0 && j >= floor; j--) {
             const t = lines[j].trim();
             if (!t) continue;
             if (/^name\s*:/i.test(t)) { title = j; break; }
@@ -281,6 +384,18 @@ function findActorStarts(lines) {
         if (title < 0) {
             title = h;
             for (let j = floor; j < h; j++) if (lines[j].trim() && !belongsToBlock(lines[j].trim())) { title = j; break; }
+        }
+        // The name over its stat box, which prints the name again as its own title: "Renraku LEBD-2" /
+        // "Police Roto-Drone" / (blank) / "Renraku LEBD-2" / table. The block starts at the first.
+        if (title >= 0 && title < h) {
+            const same = (a, b) => a.toLowerCase().replace(/[^a-z0-9]+/g, '') === b.toLowerCase().replace(/[^a-z0-9]+/g, '');
+            for (let k = title - 1, seen = 0, blanks = 0; k >= floor && seen < 3 && blanks < 2; k--) {
+                const u = lines[k].trim();
+                if (!u) { blanks++; continue; }
+                seen++;
+                if (same(u, lines[title].trim()) && isActorTitle(u)) { title = k; break; }
+                if (!isActorTitle(u) && !isTagLine(u)) break;
+            }
         }
         // "PILAR CARRILLO," above "A.K.A. MOSAIC".
         if (/^a\.?k\.?a\.?\s/i.test(lines[title]?.trim() ?? '') && title - 1 >= floor && isCaps(lines[title - 1].trim())) title--;

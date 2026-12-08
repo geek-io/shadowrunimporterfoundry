@@ -8,6 +8,28 @@ A Foundry VTT v13 and v14 module for the [Shadowrun 5th Edition system](https://
 
 <a href="https://patreon.com/geekioshow"><img src="assets/Patreon-Logo.png" alt="All my work is always free, but a little bit of help is always appreciated" width="240"></a>
 
+# v 0.1.10
+
+Tested end to end on two Shadowrun Missions season 9 adventures, Started from the Bottom and Learning Little from Victory, which print every stat block twice, once for each edition.
+
+- **Character sheets become player characters.** Open the PDF of a character sheet and it is read as a player character (not an NPC) with its attributes, skills, qualities, ware, armor, weapons, gear, spells, powers, contacts and identities; its vehicles and drones come in as vehicle actors. Two kinds of sheet are read: Chummer5a sheets, and Hero Lab sheets such as the Shadowrun Missions pre-generated characters for Chicago and Neo-Tokyo. On a Hero Lab sheet the pages of rules text after *Background & Personal Details* are skipped, and where Hero Lab printed two texts over each other (some licence lists and quality descriptions) only what can be read is kept.
+- **Import into a new compendium.** Under *Where should they go?*, **Create a new compendium…** is now a choice for actors and for items. Give it a name and it is created in the world when you import (a compendium holds one kind of document, so actors and items each get their own). If a compendium with that name already exists it is used, and a second import goes into the same one. Gamemasters only.
+- **Two-edition books: the Fifth Edition stats are imported.** Everything under a `Shadowrun, Sixth World` or `Sixth World stats` heading is left out, and so is any stat block with a `DR  I/ID  AC  CM  MOVE` row. Hosts printed once per edition import once, with the Fifth Edition ratings. The headings themselves are never taken for names. After parsing, the importer says how many Sixth World sections it left out and lists any NPCs the book only gives Sixth World stats for.
+- **Stat boxes across the columns are read in the right order.** These books set stat blocks in boxes of small type that run across both columns, above or below the adventure's text. A box is now read on its own, left half then right half, instead of being mixed with the text beside it.
+- **Page banners are left out.** Text printed at the same place on most pages (the adventure's title across the top, "PAGE" and the page number) no longer lands in the middle of entries, and a large title centred over both columns no longer stops the columns from being found.
+- **Names:**
+  - `(Male Troll, Shamanic Mystic Adept)` under a name sets the metatype and role, and the description under it goes to the biography however long it is.
+  - Names over two lines in normal case (`NeoNET Trans-Asia` / `Security Trooper` / `(4, Human, Professional Rating 5)`) are joined.
+  - The name printed again as the title of the stat box (`yakuza kobun`) is dropped, and names that come out of the PDF in lower case get their capitals back.
+- **Hosts** with the table header `R  A  S  D  F` are read, and a title split over two lines (`Host: All-Nippon` / `News Station`) is joined.
+- **Vehicles and drones** with the header `HAND SPEED ACCEL BOD ARM PIL SENS SEAT` are read, values such as `3 (4)` use the base value, `Sensors:` lines go to the notes, and "Roto-Drone" on the line under the name makes it an aircraft drone.
+- **Skills:** `Active Skills:` lists, `Pilot 2 (Aircraft)` and `Pilot: Ground 5` (read as Pilot Aircraft and Pilot Ground Craft), a rating on the next line (`Unarmed Combat (Aikido)` / `6(9) (+2)`), and "Intimidate" and "Lockpicking" (read as Intimidation and Locksmith).
+- **Qualities and augmentations** separated by a slash (`Guts, Toughness / SINner (Japan)`, `wired reflexes 1 / cerebral booster 2`) become separate items.
+- **Weapons** written with `Acc 6[7]` keep all their stats instead of breaking into pieces, and gear with a bracket inside a bracket (`helmet [w/ commlink [Device Rating 7], trodes]`) stays one item.
+- A label the importer has no field for (`Drunken Boxing Maneuvers: ...`) is kept as a note instead of being run onto the gear list.
+- **Book misprints handled:** `Blades, 5` (a comma before the rating), a comma missing between two skills, `(w(` for `(w/`, and a skill name wrapped as `Exotic Ranged` / `Weapon: Flamethrower 1`.
+- **Shadowrun 5e system 0.38:** that version stores cost, availability and essence in a new way. The importer now writes whichever form the installed system uses, so imports work on 0.37 and on 0.38.
+
 # v 0.1.9
 
 Tested end to end on the Shadowrun Missions adventure Dirty Laundry: every NPC, critter, spirit, drone, host and contact comes through.

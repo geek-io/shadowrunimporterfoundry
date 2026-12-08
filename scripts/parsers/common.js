@@ -68,6 +68,9 @@ export const SKILL_ALIASES = {
     'thrown weapons': 'throwing_weapons',
     'assessing': 'assensing',
     'sneak': 'sneaking',
+    'intimidate': 'intimidation',
+    'lockpicking': 'locksmith',
+    'computers': 'computer',
     'thrown weapon': 'throwing_weapons',
     'throwing weapon': 'throwing_weapons',
     'ritual spellcasting': 'ritual_spellcasting',
@@ -275,13 +278,27 @@ export function tidyName(name) {
         s = s.toLowerCase().split(' ').map((w, i) => {
             if (i > 0 && small.has(w)) return w;
             // Keep roman numerals and known acronyms upper case.
-            if (/^(i{1,3}|iv|v|vi{0,3}|ix|x)$/.test(w) || /^(ic|ar|vr|smg|lmg|mmg|hmg|ap|dv|rcc|sin|pan|ai|emp|ucas|cas|nan|mct|hk|gmc|cfd|ki|kfc|pcc|cz)$/.test(w)) return w.toUpperCase();
+            if (/^(i{1,3}|iv|v|vi{0,3}|ix|x)$/.test(w) || /^(ic|ar|vr|smg|lmg|mmg|hmg|ap|dv|rcc|sin|pan|ai|emp|ucas|cas|nan|mct|hk|gmc|cfd|ki|kfc|pcc|cz|ntmp|ann)$/.test(w)) return w.toUpperCase();
             if (/^(?:[a-z]\.){2,}$/.test(w)) return w.toUpperCase();      // "U.C.A.S."
             if (/^mct-/.test(w)) return `MCT-${w.slice(4).replace(/^[a-z]/, c => c.toUpperCase())}`;
             return w.replace(/(^|[-/("“])([a-z])/g, (m, p, c) => p + c.toUpperCase());
         }).join(' ');
     }
     return s;
+}
+
+/**
+ * Small capitals come out of a PDF as "ando daisuke", "Ando daisuke" or "terajima CAMPAIGN": the name of
+ * an NPC or host gets its capitals back. Names that already have them are left alone.
+ */
+export function properName(name) {
+    const words = String(name ?? '').split(' ');
+    const small = /^(a|an|and|as|at|but|by|for|in|of|on|or|the|to|vs|with|de|del|la|von|van)$/;
+    if (!words.some((w, i) => /^[a-z]/.test(w) && !(i > 0 && small.test(w)))) return name;
+    const letters = name.replace(/[^A-Za-z]/g, '');
+    if (letters === letters.toLowerCase()) return tidyName(name.toUpperCase());
+    return words.map((w, i) => (i > 0 && small.test(w) ? w : /^[a-z]/.test(w) ? w[0].toUpperCase() + w.slice(1)
+        : /^[A-Z]{4,}$/.test(w) ? w[0] + w.slice(1).toLowerCase() : w)).join(' ');
 }
 
 /** Normalise names for matching ("Ares Predator V" == "ares predator v"). */

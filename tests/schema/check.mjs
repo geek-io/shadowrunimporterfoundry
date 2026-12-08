@@ -59,6 +59,16 @@ const { parseText } = await import(pathToFileURL(path.join(moduleDir, 'scripts/p
 const { parseJSON } = await import(pathToFileURL(path.join(moduleDir, 'scripts/parsers/json-parser.js')).href);
 const { buildAll } = await import(pathToFileURL(path.join(moduleDir, 'tests/pipeline.mjs')).href);
 const { readFileSync } = await import('node:fs');
+const { adaptToSystem } = await import(pathToFileURL(path.join(moduleDir, 'scripts/build/system-compat.js')).href);
+// System 0.38 and later store cost, availability and essence as base/value fields.
+const systemVersion = (() => {
+    for (const f of ['system.json', 'public/system.json']) {
+        try { return JSON.parse(readFileSync(path.join(systemDir, f), 'utf8')).version; } catch { /* next */ }
+    }
+    return '0';
+})();
+const [major, minor] = String(systemVersion).split('.').map(Number);
+const modern = major > 0 || minor >= 38;
 
 function check(field, value, p, errors) {
     if (!field) return errors.push(`${p}: no such field`);
@@ -95,6 +105,7 @@ for (const f of process.argv.slice(3)) {
     const text = readFileSync(f, 'utf8');
     const { records } = /\.jsonl?$/.test(f) ? parseJSON(text) : parseText(text);
     for (const b of buildAll(records)) {
+        adaptToSystem(b.data, modern);
         total++;
         const schema = schemas[b.kind][b.data.type];
         const errors = [];

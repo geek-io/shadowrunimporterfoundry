@@ -4,6 +4,7 @@
  */
 import { buildItem } from '../build/item-builder.js';
 import { buildActor } from '../build/actor-builder.js';
+import { adaptToSystem, usesTechnologyFields } from '../build/system-compat.js';
 import { matchKey, skillKey, toNumber, textToHTML, escapeHTML } from '../parsers/common.js';
 import { MODULE_ID, log, isV14, hasSkillItems, t } from './compat.js';
 
@@ -42,7 +43,7 @@ export function buildEntry(record) {
             entry.plan = { skills: [], children: [], reconcile: {} };
         } else if (record.documentName === 'Actor') {
             const { data, plan, warnings } = buildActor(record);
-            entry.data = data;
+            entry.data = adaptToSystem(data, usesTechnologyFields());
             entry.plan = plan;
             entry.warnings.push(...warnings);
             for (const child of plan.children) child.warnings ??= [];
@@ -50,7 +51,7 @@ export function buildEntry(record) {
             const fields = { ...(record.fields ?? {}) };
             if (fields.notes) fields.description = [fields.description, fields.notes].filter(Boolean).join('\n\n');
             const { data, warnings } = buildItem({ type: record.type, name: record.name, fields, hint: record.hint ?? {} });
-            entry.data = data;
+            entry.data = adaptToSystem(data, usesTechnologyFields());
             entry.warnings.push(...warnings);
         }
         validateType(entry);
@@ -91,7 +92,8 @@ export function summarize(entry) {
         if (dmg?.base !== undefined) bits.push(`DV ${dmg.attribute ? `(${dmg.attribute.slice(0, 3).toUpperCase()}+${dmg.base})` : dmg.base}${(dmg.type?.base ?? 'p')[0].toUpperCase()}`);
         if (dmg?.ap?.base) bits.push(`AP ${dmg.ap.base}`);
         if (s.armor?.base) bits.push(`Armor ${s.armor.accessory ? '+' : ''}${s.armor.base}`);
-        if (s.essence) bits.push(`Ess ${s.essence}`);
+        const ess = s.technology?.essence?.base ?? s.essence;
+        if (ess) bits.push(`Ess ${ess}`);
         if (s.drain !== undefined && entry.type === 'spell') bits.push(`DV F${s.drain >= 0 ? '+' : ''}${s.drain}`);
         if (s.fade !== undefined) bits.push(`FV L${s.fade >= 0 ? '+' : ''}${s.fade}`);
         if (s.pp) bits.push(`${s.pp} PP`);
@@ -105,8 +107,10 @@ export function summarize(entry) {
             const ic = entry.record?.fields?.ic;
             if (ic?.length) bits.push(`IC: ${ic.join(', ')}`);
         }
-        if (s.technology?.availability) bits.push(`Avail ${s.technology.availability}`);
-        if (s.technology?.cost) bits.push(`${s.technology.cost}¥`);
+        const avail = s.technology?.availability?.label ?? s.technology?.availability;
+        const cost = s.technology?.cost?.base ?? s.technology?.cost;
+        if (avail && avail !== '0') bits.push(`Avail ${avail}`);
+        if (cost) bits.push(`${cost}¥`);
         if (s.category) bits.push(s.category);
     }
     return bits.join(' · ');
@@ -123,7 +127,46 @@ export function listDestinations(documentName) {
         if (pack.metadata.system && pack.metadata.system !== game.system.id) continue;
         out.push({ value: pack.collection, label: `${pack.title} (${pack.collection})` });
     }
+    // Only a Gamemaster can create a compendium.
+    if (game.user.isGM) out.push({ value: NEW_COMPENDIUM, label: t('Destination.New') });
     return out;
+}
+
+/** Destination value for "create a new compendium"; its name is in options.actorPackName / itemPackName. */
+export const NEW_COMPENDIUM = 'new';
+
+/**
+ * Turn a "new compendium" destination into a real one: the world compendium of that name and
+ * document type is used if it exists and is unlocked, otherwise it is created.
+ * @returns {Promise<string>} the compendium's collection id ("world.my-import")
+ */
+export async function ensureCompendium(documentName, name) {
+    const label = String(name ?? '').replace(/\s+/g, ' ').trim();
+    if (!label) throw new Error(t('Errors.PackNameMissing', { document: t(`Labels.${documentName}`) }));
+    const same = game.packs.find(p => p.documentName === documentName && p.metadata.packageType === 'world'
+        && p.title.toLowerCase() === label.toLowerCase());
+    if (same) {
+        if (same.locked) throw new Error(t('Errors.PackLocked', { name: same.title }));
+        return same.collection;
+    }
+    if (!game.user.isGM) throw new Error(t('Errors.PackNeedsGM'));
+    const Collection = foundry.documents?.collections?.CompendiumCollection ?? globalThis.CompendiumCollection;
+    const pack = await Collection.createCompendium({ label, type: documentName, system: game.system.id });
+    return pack.collection;
+}
+
+/**
+ * Replace "new compendium" destinations in the options with the compendiums' ids (creating them when
+ * something will be imported into them). The options object is changed, so a second import goes into
+ * the same compendium.
+ */
+export async function resolveDestinations(entries, options) {
+    for (const [documentName, key, nameKey] of [['Actor', 'actorDestination', 'actorPackName'], ['Item', 'itemDestination', 'itemPackName']]) {
+        if (options[key] !== NEW_COMPENDIUM) continue;
+        if (!entries.some(e => e.documentName === documentName)) continue;
+        options[key] = await ensureCompendium(documentName, options[nameKey]);
+    }
+    return options;
 }
 
 /** Existing folder paths ("NPCs/Gangers") for a document type and destination. */
@@ -167,6 +210,7 @@ async function existingIndex(documentName, destination) {
         for (const doc of collection) map.set(`${doc.type}|${doc.name.toLowerCase()}`, doc.id);
     } else {
         const pack = game.packs.get(destination);
+        if (!pack) return map;          // a compendium still to be created, with nothing going into it
         const index = await pack.getIndex({ fields: ['type'] });
         for (const e of index) map.set(`${e.type}|${e.name.toLowerCase()}`, e._id);
     }
@@ -290,7 +334,7 @@ async function resolveChild(child, { library, matchItems }) {
     if (fields.notes) fields.description = fields.notes;
     const nameOnly = !Object.values(fields).some(v => v !== undefined && v !== null && String(v).trim() !== '');
     const { data, warnings } = buildItem({ type: child.type, name: child.name, fields, hint: child.hint ?? {}, owned: true });
-    return { data, matched: false, nameOnly, warnings: nameOnly ? [] : warnings };
+    return { data: adaptToSystem(data, usesTechnologyFields()), matched: false, nameOnly, warnings: nameOnly ? [] : warnings };
 }
 
 /* ------------------------------------------------------------------ */
@@ -313,6 +357,7 @@ export async function importEntries(entries, options) {
     const todo = entries.filter(e => e.include && !e.error && e.data);
     const summary = { created: [], replaced: [], skipped: [], failed: [], matched: 0, built: 0 };
     if (!todo.length) return summary;
+    await resolveDestinations(todo, options);
 
     const library = options.matchItems && todo.some(e => e.documentName === 'Actor') ? await new ItemLibrary().load() : null;
     const indexes = {

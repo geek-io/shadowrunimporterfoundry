@@ -68,8 +68,8 @@ export async function extractPdfText(buffer, opts = {}) {
         await doc.destroy();
     }
     opts.onProgress?.({ page: 0, done: pages.length, total: pages.length });
-    const { text, emptyPages, decoded } = pagesToText(read, opts.columns ?? 'auto');
-    return { text, pageCount: doc.numPages, pages, emptyPages, decoded };
+    const { text, emptyPages, decoded, sheet } = pagesToText(read, opts.columns ?? 'auto');
+    return { text, pageCount: doc.numPages, pages, emptyPages, decoded, sheet };
 }
 
 /**
@@ -79,14 +79,138 @@ export async function extractPdfText(buffer, opts = {}) {
  */
 export function pagesToText(read, columns = 'auto') {
     const { decoded } = decodePdfText(read.map(p => p.items));
+    // Character sheets (Chummer and Hero Lab exports) are tables all the way down: they are laid out
+    // on a fixed-width grid so every cell keeps its column, and read by the character sheet parsers.
+    const heroLab = columns === 'auto' && isHeroLabSheet(read);
+    const sheet = heroLab || (columns === 'auto' && isCharacterSheet(read));
+    if (!sheet) dropRepeatedFurniture(read);
     const out = [];
     const emptyPages = [];
     for (const p of read) {
-        const text = pageToText(p.items, p.width, columns, p.height);
+        const text = heroLab ? heroLabText(p.items, p.width) : sheet ? gridText(p.items) : pageToText(p.items, p.width, columns, p.height);
         if (!text.trim()) emptyPages.push(p.pageNo);
         out.push(text);
     }
-    return { text: out.join('\n\n'), emptyPages, decoded };
+    return { text: out.join('\n\n'), emptyPages, decoded, sheet };
+}
+
+/** A character sheet printed by a character generator: its first pages carry these table titles. */
+function isCharacterSheet(read) {
+    return read.slice(0, 3).some(p => {
+        const strs = new Set(p.items.map(it => String(it.str ?? '').trim()));
+        return strs.has('PHYSICAL ATTRIBUTES') && strs.has('MENTAL ATTRIBUTES') && strs.has('SPECIAL ATTRIBUTES');
+    });
+}
+
+/** A character sheet printed by Hero Lab: every page carries its trademark line. */
+function isHeroLabSheet(read) {
+    return read.slice(0, 3).some(p => p.items.some(it => /^Hero Lab and the Hero Lab logo/.test(String(it.str ?? '').trim())));
+}
+
+/** Width of one text column of a Hero Lab page, in points: x 178 (where the second half of a column starts) is column 68. */
+const HERO_LAB_CW = 2.6;
+
+/**
+ * A Hero Lab page as text. The page is two columns that are read one after the other; inside a
+ * column every run keeps its position (as in gridText), because skills, limits and resistances
+ * are printed in two halves side by side. Lines in small type (the details under an entry's
+ * name) start with "> ".
+ */
+function heroLabText(items, width) {
+    const mid = (width || 612) / 2;
+    const runs = items
+        .filter(it => typeof it.str === 'string' && it.str.trim())
+        .map(it => ({ str: it.str.replace(/\s+/g, ' '), x: it.transform[4], y: it.transform[5], w: it.width ?? 0, h: Math.abs(it.transform[3]) || it.height || 10 }))
+        .filter(r => r.y > 59.5);                                   // the trademark lines and the validation report
+    const out = [];
+    for (const half of [runs.filter(r => r.x < mid), runs.filter(r => r.x >= mid).map(r => ({ ...r, x: r.x - (mid - 30) }))]) {
+        half.sort((a, b) => b.y - a.y || a.x - b.x);
+        const lines = [];
+        for (const r of half) {
+            const l = lines.length && lines[lines.length - 1].y - r.y <= 4 ? lines[lines.length - 1] : null;
+            if (l) l.runs.push(r); else lines.push({ y: r.y, runs: [r] });
+        }
+        const split = [];
+        for (const l of lines) {
+            l.runs.sort((a, b) => a.x - b.x);
+            // Two texts printed over each other (a Hero Lab fault): the larger one is a name, kept on its own line.
+            const over = l.runs.some((r, i) => i > 0 && r.x < l.runs[i - 1].x + l.runs[i - 1].w - 3);
+            const big = l.runs.filter(r => r.h > 8.6);
+            if (over && big.length && big.length < l.runs.length) split.push({ y: l.y, runs: big }, { y: l.y, runs: l.runs.filter(r => r.h <= 8.6) });
+            else split.push(l);
+        }
+        let prev = null;
+        for (const l of split) {
+            let s = '';
+            let end = null;
+            for (const r of l.runs) {
+                const col = Math.round(r.x / HERO_LAB_CW);
+                const gap = end === null ? Infinity : r.x - end;
+                if (gap > r.h * 0.6) s = col > s.length + 1 ? s.padEnd(col) : `${s}  `;
+                else if (s && gap > r.h * 0.12 && !s.endsWith(' ') && !r.str.startsWith(' ')) s += ' ';
+                s += r.str;
+                end = r.x + r.w;
+            }
+            if (prev && prev.y - l.y > 16) out.push('');
+            out.push(l.runs[0].h <= 8.6 ? `> ${s.slice(2)}` : s.replace(/\s+$/, ''));
+            prev = l;
+        }
+        out.push('');
+    }
+    return out.join('\n');
+}
+
+/**
+ * A page as fixed-width text: every run starts at the column its x position gives it, so the cells
+ * of a table line up under their header whatever is beside them (like a typewriter copy of the page).
+ */
+function gridText(items) {
+    const runs = items
+        .filter(it => typeof it.str === 'string' && it.str.trim())
+        .map(it => ({ str: it.str.replace(/\s+/g, ' '), x: it.transform[4], y: it.transform[5], w: it.width ?? 0, h: Math.abs(it.transform[3]) || it.height || 10 }));
+    if (!runs.length) return '';
+    const hs = runs.map(r => r.h).sort((a, b) => a - b);
+    const cw = (hs[Math.floor(hs.length / 2)] || 8) * 0.34;       // a little under the average letter width
+    const out = [];
+    let prev = null;
+    for (const line of groupLines(runs)) {
+        let s = '';
+        let end = null;
+        for (const r of line.runs) {
+            const col = Math.round(r.x / cw);
+            const gap = end === null ? Infinity : r.x - end;
+            // Runs that follow each other closely are one cell; a new cell starts at its own column.
+            if (gap > r.h * 0.6) s = col > s.length + 1 ? s.padEnd(col) : `${s}  `;
+            else if (s && gap > r.h * 0.12 && !s.endsWith(' ') && !r.str.startsWith(' ')) s += ' ';
+            s += r.str;
+            end = r.x + r.w;
+        }
+        if (prev && prev.y - line.y > Math.max(prev.h, line.h) * 1.8) out.push('');
+        out.push(s.replace(/\s+$/, ''));
+        prev = line;
+    }
+    return out.join('\n');
+}
+
+/**
+ * Running headers and footers: text printed at the same place on most pages (the adventure's title
+ * across the top, "PAGE" beside the page number). Page numbers count as the same text. Only the top
+ * and bottom of the page are looked at, and only in selections of four or more pages.
+ */
+function dropRepeatedFurniture(read) {
+    if (read.length < 4) return;
+    const keyOf = (it, p) => {
+        const y = it.transform?.[5], x = it.transform?.[4];
+        if (typeof it.str !== 'string' || !it.str.trim() || y === undefined || !p.height) return null;
+        if (y > p.height * 0.14 && y < p.height * 0.86) return null;
+        return `${it.str.trim().toLowerCase().replace(/\d+/g, '#')}|${Math.round(x / 4)}|${Math.round(y / 4)}`;
+    };
+    const seen = new Map();
+    for (const p of read) {
+        for (const k of new Set(p.items.map(it => keyOf(it, p)).filter(Boolean))) seen.set(k, (seen.get(k) ?? 0) + 1);
+    }
+    const need = Math.max(4, read.length * 0.4);
+    for (const p of read) p.items = p.items.filter(it => { const k = keyOf(it, p); return !k || seen.get(k) < need; });
 }
 
 /* ------------------------------------------------------------------ */
@@ -156,8 +280,12 @@ function findGutters(runs, pageWidth) {
     // paragraph or title over both columns) are left out here; they are read as full-width lines.
     const occ = new Float64Array(Math.ceil(width) + 1);
     const wide = (maxX - minX) * 0.55;
+    // A banner title in display type at the top of the page ("STARTED FROM / THE BOTTOM", centred
+    // over both columns) is not column text either.
+    const top = Math.max(...text.map(r => r.y + r.h)), bottom = Math.min(...text.map(r => r.y));
+    const banner = r => r.h >= hMed * 1.5 && r.y > top - (top - bottom) * 0.15;
     for (const r of text) {
-        if (r.w > wide) continue;
+        if (r.w > wide || banner(r)) continue;
         const a = Math.max(0, Math.floor(r.x)), b = Math.min(occ.length - 1, Math.ceil(r.x + r.w));
         for (let x = a; x < b; x++) occ[x] += r.h;
     }
@@ -302,13 +430,22 @@ function layoutText(runs, gutters, pageHeight) {
     const cuts = fullLines.map(l => l.y); // descending
     const out = [];
     let upper = Infinity;
-    const emitBand = (lo, hi) => {
+    const emitColumns = (lo, hi) => {
         for (let i = 0; i < strips.length; i++) {
             if (!keep[i]) continue;
             const rs = strips[i].filter(r => r.y < hi && r.y >= lo);
             const t = linesToText(groupLines(rs));
             if (t.trim()) out.push(t);
         }
+    };
+    // A stat box laid across the columns is read on its own (its left half, then its right half)
+    // before the text under it: the band is cut at each blank band across all columns where a box
+    // ends (see boxBreaks).
+    const emitBand = (lo, hi) => {
+        const cols = strips.filter((_, i) => keep[i]).map(rs => groupLines(rs.filter(r => r.y < hi && r.y >= lo)));
+        let upperY = hi;
+        for (const y of boxBreaks(cols)) { emitColumns(y, upperY); upperY = y; }
+        emitColumns(lo, upperY);
     };
     for (const line of fullLines) {
         emitBand(line.y, upper);
@@ -318,6 +455,71 @@ function layoutText(runs, gutters, pageHeight) {
     emitBand(-Infinity, upper);
     void cuts;
     return out.join('\n\n');
+}
+
+/**
+ * Where a band of columns is cut into boxes: the y of each cut, highest first. Some books set stat
+ * blocks in boxes across both columns, in small type, with the adventure's text above or below in
+ * larger type; a box is read left half then right half, on its own. Cuts are only made at blank
+ * bands across every column, more than two lines tall:
+ *  - where small type above gives way to larger type below in every column (box over text),
+ *  - where text gives way to small type below in every column (text over box),
+ *  - where the left column goes on with an edition heading ("Shadowrun, Sixth World stats"), which
+ *    starts a box in books that print every stat block for two editions,
+ *  - where the left column's last line ends in a hyphen and carries on at the top of the next
+ *    column rather than under the blank band.
+ * Stat blocks that are simply part of the columns' own flow make none of these, so ordinary pages
+ * are read column by column as before.
+ * @param {object[][]} cols lines of each column, top to bottom
+ */
+function boxBreaks(cols) {
+    cols = cols.filter(c => c.length);
+    if (cols.length < 2) return [];
+    const all = cols.flat().sort((a, b) => b.y - a.y);
+    const med = ls => { const hs = ls.map(l => l.h).sort((a, b) => a - b); return hs[Math.floor(hs.length / 2)] ?? 0; };
+    const gaps = [];
+    for (let i = 0; i + 1 < all.length; i++) {
+        const yA = all[i].y, yB = all[i + 1].y;
+        const near = med(all.slice(Math.max(0, i - 6), i + 1)), far = med(all.slice(i + 1, i + 8));
+        if (yA - yB <= Math.max(near, far) * 2.2) continue;
+        const sides = cols.map(c => ({ above: c.filter(l => l.y >= yA), below: c.filter(l => l.y <= yB) }));
+        const both = sides.filter(sd => sd.above.length && sd.below.length);
+        const step = h => Math.max(1.5, h * 0.2);
+        // Box over text: larger type below, next to the cut and in the column as a whole.
+        const up = both.length >= 2 && both.every(sd => {
+            const a = med(sd.above.slice(-7)), b = med(sd.below.slice(0, 7));
+            return b - a >= step(a) && med(sd.below) - med(sd.above) >= step(a);
+        });
+        // Text over box: the lines right above the cut are in the text's type, the box below is smaller.
+        // (Two boxes side by side, each starting its own stat table, belong to the columns they sit in.)
+        // Every column gets smaller, at least one of them clearly (a box may open with a few lines of
+        // its own introduction in a size between the two).
+        const drop = sd => { const b = med(sd.below.slice(0, 7)); return Math.min(Math.min(...sd.above.slice(-2).map(l => l.h)), med(sd.above.slice(-7))) - b; };
+        const down = both.length >= 2 && both.every(sd => drop(sd) >= 1) && both.some(sd => drop(sd) >= step(med(sd.below.slice(0, 7)))) && sides.filter(sd => sd.below.slice(0, 4).some(isHeaderRow)).length < 2;
+        const first = sides.findIndex(sd => sd.above.length);
+        const next = sides.findIndex((sd, k) => k > first && sd.above.length);
+        const wraps = first >= 0 && next > first && /[A-Za-z]-$/.test(lineText(sides[first].above.at(-1)))
+            && carriesOn(sides[first].above.at(-1), sides[next].above[0])
+            && !(sides[first].below.length && carriesOn(sides[first].above.at(-1), sides[first].below[0]));
+        // Two-edition books head each box "Shadowrun, Fifth Edition" / "Shadowrun, Sixth World stats".
+        const lead = sides.find(sd => sd.above.length || sd.below.length);
+        // (Not under a paragraph that ends there: that is the box's own introduction, and the stat
+        // block under the heading carries on at the top of the next column.)
+        const edition = (EDITION_HEADING.test(lead.below.slice(0, 2).map(lineText).join(' ')) || EDITION_HEADING.test(lineText(lead.below[0] ?? { runs: [] })))
+            && !!lead.above.length && !/[.!?]$/.test(lineText(lead.above.at(-1)));
+        gaps.push({ y: (yA + yB) / 2, kind: up ? 'up' : down ? 'down' : wraps ? 'wrap' : edition ? 'edition' : '' });
+    }
+    return gaps.filter(g => g.kind && g.kind !== 'none').map(g => g.y);
+}
+
+const EDITION_HEADING = /^(?:shadowrun\s*,?\s*)?(?:fifth edition|sixth world|5e\s*(?:and|&)\s*6w)(?:\s+stats)?$/i;
+/** A stat table's header ("B A R S W L I C ESS") and its row of values. */
+const isHeaderRow = l => { const t = lineText(l).split(' '); return t.length >= 5 && t.every(w => /^[A-Z]{1,5}$/.test(w)); };
+
+/** Does line b read as the continuation of line a ("…Security Pro-" / "cedures 3, …")? */
+function carriesOn(a, b) {
+    const ta = lineText(a), tb = lineText(b);
+    return !!ta && !!tb && /^[a-z]/.test(tb) && (/[A-Za-z]-$/.test(ta) || (ta.length >= 25 && !/[.!?:;)\]”"]$/.test(ta)));
 }
 
 /** Find the emptiest vertical gutter near the middle of the page (forced two-column mode). */

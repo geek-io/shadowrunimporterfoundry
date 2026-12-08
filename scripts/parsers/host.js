@@ -12,7 +12,7 @@
  *
  * Hosts are items in the SR5 system. Labeled lines may wrap over several lines (PDF copies).
  */
-import { tidyName, toNumber } from './common.js';
+import { tidyName, properName, toNumber } from './common.js';
 
 const HOST_TITLE = /^host\s*[:–—-]\s*(\S.*)$/i;
 const STAT_WORDS = [
@@ -36,6 +36,8 @@ const GENERIC_LABEL = /^([A-Z][A-Za-z'’/&-]*(?:\s+[A-Za-z'’/&-]+){0,3})\s*:\
 
 /** "Rating Attack Sleaze Data Proc. Firewall" → ['rating','attack','sleaze','data_processing','firewall'] */
 export function hostTableColumns(line) {
+    // "R  A  S  D  F": the five columns by their initials.
+    if (/^R\s+A\s+S\s+D\s+F$/.test(String(line ?? '').trim())) return ['rating', 'attack', 'sleaze', 'data_processing', 'firewall'];
     const s = String(line ?? '').trim().replace(/\.(?=[A-Z])/g, '. ').replace(/\bdata\s+proc(?:essing|\.)?/i, 'DATAPROC').replace(/\bhost\s+rating\b/i, 'Rating');
     if (!s || s.length > 90 || /\d/.test(s)) return null;
     const cols = [];
@@ -93,6 +95,16 @@ const nextIndex = (lines, i, limit = 4) => {
  */
 export function findHostBlocks(lines, stop = {}) {
     const blocks = [];
+    // "Host: All-Nippon" / "News Station" over the box title "host: all-nippon news station": one title.
+    for (let i = 0; i < lines.length; i++) {
+        if (!HOST_TITLE.test(lines[i].trim())) continue;
+        let j = i, steps = 0;
+        while (steps < 3 && (j = nextIndex(lines, j)) >= 0 && !HOST_TITLE.test(lines[j].trim()) && !hostTableColumns(lines[j].trim())) steps++;
+        if (j > i && steps < 3 && HOST_TITLE.test(lines[j].trim())) {
+            lines[i] = lines.slice(i, j).map(l => l.trim()).filter(Boolean).join(' ');
+            lines.splice(i + 1, j - i);
+        }
+    }
     for (let i = 0; i < lines.length; i++) {
         const t = lines[i].trim();
         if (!t) continue;
@@ -165,6 +177,9 @@ export function parseHostBlock(lines) {
     for (; i < lines.length; i++) {
         const t = lines[i].trim();
         if (!t) continue;
+        // The name printed again as the title of the host's box ("host: club forgotten host").
+        const again = HOST_TITLE.exec(t)?.[1] ?? t;
+        if (!f.sections.length && name && again.toLowerCase().replace(/[^a-z0-9]+/g, '') === name.toLowerCase().replace(/[^a-z0-9]+/g, '')) continue;
         const cols = hostTableColumns(t);
         if (cols) {
             const v = nextIndex(lines, i);
@@ -199,7 +214,7 @@ export function parseHostBlock(lines) {
     }
     if (f.rating === undefined) warnings.push('No host rating found.');
     return {
-        documentName: 'Item', type: 'host', name: tidyName(name || 'Host'), fields: f, hint: {}, warnings,
+        documentName: 'Item', type: 'host', name: properName(tidyName(name || 'Host')), fields: f, hint: {}, warnings,
         raw: lines.join('\n'),
     };
 }
